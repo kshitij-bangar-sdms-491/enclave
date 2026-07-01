@@ -1,0 +1,26 @@
+Multi-Agent Research Swarm
+==========================
+
+Project Location: ~/multi-agent-swarm
+Container Name: swarm
+Port: 8000
+URL: http://localhost:8000
+
+Start Command: ./start_swarm.sh or docker start swarm
+Stop Command: docker stop swarm
+Status: curl http://localhost:8000/status
+
+Data Directory: ~/multi-agent-swarm/data/
+Logs: docker logs swarm -f
+
+Agents:
+1. Search Agent - Finds relevant information
+2. Synthesis Agent - Creates answers
+3. Validator Agent - Verifies accuracy
+
+Features:
+- Upload PDF documents
+- Ask questions about documents
+- Multi-agent collaboration
+- Zero data leaves network
+- Fully containerized

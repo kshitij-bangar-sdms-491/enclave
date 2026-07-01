@@ -1,0 +1,1308 @@
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+import uvicorn
+import os
+import shutil
+import PyPDF2
+from typing import List, Dict, Any, Optional
+import re
+import json
+import random
+from datetime import datetime
+import logging
+from collections import Counter
+import hashlib
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="Enhanced Multi-Agent Research Swarm")
+
+# Global storage
+documents = {}
+document_text = ""
+document_chunks = []
+document_metadata = {}
+
+class Question(BaseModel):
+    question: str
+    top_k: int = 3
+    language: str = "en"
+
+class ClarificationRequest(BaseModel):
+    original_question: str
+    suggestions: List[str]
+    confidence: float
+
+# ========== FEATURE 1: MULTI-LANGUAGE SUPPORT ==========
+class LanguageTranslator:
+    def __init__(self):
+        self.supported_languages = {
+            'en': 'English',
+            'es': 'Spanish',
+            'fr': 'French',
+            'de': 'German',
+            'hi': 'Hindi',
+            'zh': 'Chinese',
+            'ja': 'Japanese'
+        }
+        # Simple word mapping for demo (in production, use OPUS-MT)
+        self.translations = {
+            'what': {'es': 'qué', 'fr': 'quoi', 'de': 'was', 'hi': 'क्या', 'zh': '什么'},
+            'is': {'es': 'es', 'fr': 'est', 'de': 'ist', 'hi': 'है', 'zh': '是'},
+            'are': {'es': 'son', 'fr': 'sont', 'de': 'sind', 'hi': 'हैं', 'zh': '是'},
+            'system': {'es': 'sistema', 'fr': 'système', 'de': 'System', 'hi': 'प्रणाली', 'zh': '系统'},
+            'agent': {'es': 'agente', 'fr': 'agent', 'de': 'Agent', 'hi': 'एजेंट', 'zh': '智能体'},
+            'multi': {'es': 'múltiple', 'fr': 'multiple', 'de': 'mehrere', 'hi': 'बहु', 'zh': '多'},
+            'artificial': {'es': 'artificial', 'fr': 'artificiel', 'de': 'künstlich', 'hi': 'कृत्रिम', 'zh': '人工'},
+            'intelligence': {'es': 'inteligencia', 'fr': 'intelligence', 'de': 'Intelligenz', 'hi': 'बुद्धिमत्ता', 'zh': '智能'},
+        }
+    
+    def detect_language(self, text: str) -> str:
+        """Detect language from text"""
+        # Simple detection based on common words
+        text_lower = text.lower()
+        
+        # Check for known words in different languages
+        lang_scores = {lang: 0 for lang in self.supported_languages.keys()}
+        
+        for word, translations in self.translations.items():
+            if word in text_lower:
+                lang_scores['en'] += 1
+            for lang, trans in translations.items():
+                if trans.lower() in text_lower:
+                    lang_scores[lang] += 1
+        
+        # Return the language with highest score, default to 'en'
+        best_lang = max(lang_scores, key=lang_scores.get)
+        return best_lang if lang_scores[best_lang] > 0 else 'en'
+    
+    def translate_to_english(self, text: str, source_lang: str) -> str:
+        """Translate text to English (simplified version)"""
+        if source_lang == 'en':
+            return text
+        
+        # Simple translation (word-by-word for demo)
+        words = text.split()
+        translated_words = []
+        
+        for word in words:
+            word_lower = word.lower()
+            translated = word
+            # Check if word needs translation
+            for eng_word, translations in self.translations.items():
+                if source_lang in translations and translations[source_lang].lower() == word_lower:
+                    translated = eng_word
+                    break
+            translated_words.append(translated)
+        
+        return ' '.join(translated_words)
+    
+    def translate_from_english(self, text: str, target_lang: str) -> str:
+        """Translate English text to target language"""
+        if target_lang == 'en':
+            return text
+        
+        words = text.split()
+        translated_words = []
+        
+        for word in words:
+            word_lower = word.lower()
+            translated = word
+            if word_lower in self.translations:
+                if target_lang in self.translations[word_lower]:
+                    translated = self.translations[word_lower][target_lang]
+            translated_words.append(translated)
+        
+        return ' '.join(translated_words)
+
+translator = LanguageTranslator()
+
+# ========== CORE AGENTS ==========
+
+# ========== FEATURE 4: ANOMALY DETECTOR ==========
+class AnomalyDetector:
+    def __init__(self):
+        self.anomalies_detected = 0
+        
+    def detect(self, search_results: List[Dict], synthesized_answer: str) -> Dict:
+        """Detect potential hallucinations/anomalies"""
+        anomalies = []
+        severity = "none"
+        
+        # Check 1: Search found nothing but answer is long
+        if not search_results and len(synthesized_answer.split()) > 20:
+            anomalies.append({
+                "type": "hallucination_risk",
+                "message": "Synthesizer produced long answer without search results",
+                "severity": "high"
+            })
+            severity = "high"
+        
+        # Check 2: Search results don't match answer
+        if search_results and synthesized_answer:
+            search_text = " ".join([r["text"] for r in search_results[:3]]).lower()
+            answer_text = synthesized_answer.lower()
+            
+            # Check if answer contains words from search results
+            search_words = set(search_text.split())
+            answer_words = set(answer_text.split())
+            common_words = search_words.intersection(answer_words)
+            
+            if len(common_words) < 3 and len(answer_words) > 10:
+                anomalies.append({
+                    "type": "disconnect",
+                    "message": "Answer doesn't match search results",
+                    "severity": "medium"
+                })
+                if severity == "none":
+                    severity = "medium"
+        
+        # Check 3: Confidence scoring
+        confidence = self.calculate_confidence(search_results, synthesized_answer)
+        
+        if confidence < 0.5 and len(synthesized_answer.split()) > 30:
+            anomalies.append({
+                "type": "low_confidence",
+                "message": f"Low confidence ({confidence:.0%}) with long answer",
+                "severity": "medium"
+            })
+            if severity == "none":
+                severity = "medium"
+        
+        return {
+            "anomalies": anomalies,
+            "severity": severity,
+            "confidence": confidence,
+            "should_interrupt": severity == "high",
+            "detection_count": len(anomalies)
+        }
+    
+    def calculate_confidence(self, search_results: List[Dict], answer: str) -> float:
+        """Calculate confidence score for the answer"""
+        if not search_results:
+            return 0.0
+        
+        if not answer:
+            return 0.0
+        
+        # Base confidence from search results
+        base_confidence = min(0.9, len(search_results) * 0.3)
+        
+        # Adjust based on answer length
+        answer_length = len(answer.split())
+        if answer_length < 5:
+            base_confidence *= 0.5
+        elif answer_length > 100:
+            base_confidence *= 0.8
+        
+        # Add relevance check
+        search_text = " ".join([r["text"] for r in search_results[:2]]).lower()
+        answer_lower = answer.lower()
+        
+        # Count how many search words appear in answer
+        search_words = set(search_text.split())
+        answer_words = set(answer_lower.split())
+        common = search_words.intersection(answer_words)
+        
+        relevance = len(common) / max(len(search_words), 1)
+        relevance = min(1.0, relevance * 2)  # Scale up
+        
+        # Final confidence
+        confidence = (base_confidence * 0.6) + (relevance * 0.4)
+        return round(min(1.0, confidence), 2)
+
+anomaly_detector = AnomalyDetector()
+
+# ========== AGENT 1: SEARCH AGENT ==========
+class SearchAgent:
+    def __init__(self, role="general"):
+        self.role = role
+        self.text = ""
+        self.chunks = []
+        self.section = "all"
+    
+    def process_document(self, file_path):
+        try:
+            self.text = self.extract_text(file_path)
+            self.chunks = self.chunk_text(self.text)
+            
+            # Store metadata
+            global document_metadata
+            document_metadata = {
+                "filename": os.path.basename(file_path),
+                "chunks": len(self.chunks),
+                "characters": len(self.text),
+                "processed_at": datetime.now().isoformat()
+            }
+            
+            return {"status": "success", "chunks": len(self.chunks)}
+        except Exception as e:
+            return {"status": "error", "error": str(e)}
+    
+    def extract_text(self, file_path):
+        text = ""
+        with open(file_path, 'rb') as file:
+            pdf = PyPDF2.PdfReader(file)
+            for page_num, page in enumerate(pdf.pages):
+                page_text = page.extract_text()
+                text += f"\n[PAGE {page_num + 1}]\n{page_text}\n"
+        return text
+    
+    def chunk_text(self, text, chunk_size=500):
+        # Split into chunks, preserving page information
+        chunks = []
+        current_chunk = []
+        current_size = 0
+        
+        for line in text.split('\n'):
+            if line.strip():
+                if current_size + len(line.split()) > chunk_size:
+                    chunks.append('\n'.join(current_chunk))
+                    current_chunk = [line]
+                    current_size = len(line.split())
+                else:
+                    current_chunk.append(line)
+                    current_size += len(line.split())
+        
+        if current_chunk:
+            chunks.append('\n'.join(current_chunk))
+        
+        return chunks
+    
+    def search(self, query, top_k=3):
+        if not self.chunks:
+            return [], "No document loaded"
+        
+        query_words = set(query.lower().split())
+        scored = []
+        
+        for i, chunk in enumerate(self.chunks):
+            chunk_lower = chunk.lower()
+            score = 0
+            
+            # Count word matches
+            for word in query_words:
+                if word in chunk_lower:
+                    score += 1
+            
+            # Give extra weight to page numbers
+            if '[page' in chunk_lower:
+                score *= 1.2
+            
+            if score > 0:
+                # Extract page number if present
+                page_match = re.search(r'\[PAGE\s+(\d+)\]', chunk)
+                page_number = int(page_match.group(1)) if page_match else None
+                
+                scored.append({
+                    "text": chunk,
+                    "index": i,
+                    "score": score,
+                    "page": page_number,
+                    "chunk": chunk[:100] + "..."
+                })
+        
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        top = scored[:top_k]
+        
+        if top:
+            return top, "success"
+        else:
+            return [], "No relevant information found"
+
+# ========== FEATURE 2: DYNAMIC AGENT SWARM ==========
+class AgentSwarm:
+    def __init__(self):
+        self.agents = []
+        self.active_agents = []
+    
+    def analyze_question_complexity(self, question: str) -> str:
+        """Determine question complexity"""
+        question_lower = question.lower()
+        words = len(question.split())
+        
+        # Keywords indicating complexity
+        complex_indicators = [
+            'compare', 'contrast', 'analyze', 'evaluate', 'explain',
+            'how', 'why', 'what are the differences', 'impact',
+            'relationship', 'multiple', 'various', 'several'
+        ]
+        
+        # Count complex indicators
+        complexity_score = sum(1 for word in complex_indicators if word in question_lower)
+        
+        # Long questions are often complex
+        if words > 15:
+            complexity_score += 1
+        
+        if complexity_score >= 3 or words > 25:
+            return "complex"
+        elif complexity_score >= 1 or words > 10:
+            return "moderate"
+        else:
+            return "simple"
+    
+    def spawn_agents(self, question: str) -> List[Dict]:
+        """Dynamically create agents based on question complexity"""
+        complexity = self.analyze_question_complexity(question)
+        
+        agents = []
+        
+        if complexity == "simple":
+            # Simple question: 1 agent (combined search + synthesize)
+            agents.append({
+                "id": "agent_1",
+                "role": "searcher_synthesizer",
+                "specialty": "general",
+                "priority": 1
+            })
+            
+        elif complexity == "moderate":
+            # Moderate: 2 agents
+            agents.append({
+                "id": "agent_1",
+                "role": "searcher",
+                "specialty": "general",
+                "priority": 1
+            })
+            agents.append({
+                "id": "agent_2",
+                "role": "synthesizer",
+                "specialty": "general",
+                "priority": 2
+            })
+            
+        else:  # complex
+            # Complex: 5 agents - 3 searchers, 1 synthesizer, 1 validator
+            specialties = ["technical", "context", "details"]
+            for i, specialty in enumerate(specialties, 1):
+                agents.append({
+                    "id": f"searcher_{i}",
+                    "role": "searcher",
+                    "specialty": specialty,
+                    "priority": 1
+                })
+            agents.append({
+                "id": "synthesizer",
+                "role": "synthesizer",
+                "specialty": "all",
+                "priority": 2
+            })
+            agents.append({
+                "id": "validator",
+                "role": "validator",
+                "specialty": "all",
+                "priority": 3
+            })
+        
+        self.active_agents = agents
+        return agents
+    
+    def get_agent_count(self) -> int:
+        return len(self.active_agents)
+
+agent_swarm = AgentSwarm()
+
+# ========== AGENT 2: SYNTHESIS AGENT ==========
+class SynthesisAgent:
+    def synthesize(self, question, search_results, complexity="simple"):
+        if not search_results:
+            return "I couldn't find relevant information to answer your question."
+        
+        # Different synthesis strategies based on complexity
+        if complexity == "simple":
+            # Simple: Just combine top result
+            context = search_results[0]["text"][:300]
+            return f"Based on the document: {context}..."
+            
+        elif complexity == "moderate":
+            # Moderate: Combine top 2 results
+            contexts = [r["text"][:200] for r in search_results[:2]]
+            combined = "\n".join(contexts)
+            return f"Based on multiple sources:\n{combined}"
+            
+        else:  # complex
+            # Complex: Analyze all results and synthesize
+            contexts = []
+            for r in search_results[:3]:
+                if "technical" in r.get("specialty", ""):
+                    contexts.append(f"[Technical] {r['text'][:150]}")
+                elif "context" in r.get("specialty", ""):
+                    contexts.append(f"[Context] {r['text'][:150]}")
+                else:
+                    contexts.append(f"[General] {r['text'][:150]}")
+            
+            combined = "\n".join(contexts)
+            return f"Comprehensive analysis:\n{combined}"
+
+synthesis_agent = SynthesisAgent()
+
+# ========== AGENT 3: VALIDATOR AGENT ==========
+class ValidatorAgent:
+    def validate(self, question, answer, search_results, confidence):
+        if not search_results:
+            return {
+                "valid": False,
+                "message": "No relevant information found in the document",
+                "confidence": 0.0
+            }
+        
+        if "couldn't find" in answer.lower() or "no relevant" in answer.lower():
+            return {
+                "valid": False,
+                "message": "Answer not found in document",
+                "confidence": 0.0
+            }
+        
+        # Check answer relevance
+        question_words = set(question.lower().split())
+        answer_words = set(answer.lower().split())
+        common = question_words.intersection(answer_words)
+        
+        relevance_score = len(common) / max(len(question_words), 1)
+        final_confidence = (confidence * 0.7) + (relevance_score * 0.3)
+        
+        is_valid = final_confidence > 0.4
+        
+        return {
+            "valid": is_valid,
+            "message": "Answer appears relevant" if is_valid else "Answer may not be directly related",
+            "confidence": round(final_confidence, 2)
+        }
+
+validator_agent = ValidatorAgent()
+
+# ========== FEATURE 1: CONFIDENCE SCORING + SHOW YOUR WORK ==========
+class ConfidenceScorer:
+    def calculate_confidence(self, search_results: List[Dict], answer: str) -> Dict:
+        """Calculate detailed confidence score"""
+        if not search_results:
+            return {
+                "score": 0.0,
+                "breakdown": {
+                    "source_relevance": 0.0,
+                    "answer_relevance": 0.0,
+                    "source_count": 0,
+                    "consistency": 0.0
+                },
+                "level": "very_low"
+            }
+        
+        # Factor 1: Number of sources
+        source_count = len(search_results)
+        source_score = min(1.0, source_count / 5)
+        
+        # Factor 2: Source relevance scores
+        avg_relevance = sum(r.get("score", 0) for r in search_results) / max(source_count, 1)
+        relevance_score = min(1.0, avg_relevance / 10)
+        
+        # Factor 3: Answer consistency (check if answer matches sources)
+        if answer:
+            answer_lower = answer.lower()
+            source_text = " ".join([r["text"] for r in search_results[:3]]).lower()
+            source_words = set(source_text.split())
+            answer_words = set(answer_lower.split())
+            common = source_words.intersection(answer_words)
+            
+            if len(source_words) > 0:
+                consistency = len(common) / max(len(source_words), 1)
+                consistency = min(1.0, consistency * 3)  # Scale up
+            else:
+                consistency = 0.0
+        else:
+            consistency = 0.0
+        
+        # Factor 4: Source freshness (page number distribution)
+        pages = [r.get("page", 1) for r in search_results if r.get("page")]
+        if pages:
+            page_spread = max(pages) - min(pages) + 1 if len(pages) > 1 else 1
+            spread_score = min(1.0, page_spread / 5)
+        else:
+            spread_score = 0.5
+        
+        # Calculate overall confidence
+        overall = (
+            source_score * 0.3 +
+            relevance_score * 0.3 +
+            consistency * 0.25 +
+            spread_score * 0.15
+        )
+        
+        # Determine confidence level
+        if overall >= 0.8:
+            level = "very_high"
+            label = "Very High"
+        elif overall >= 0.6:
+            level = "high"
+            label = "High"
+        elif overall >= 0.4:
+            level = "medium"
+            label = "Medium"
+        elif overall >= 0.2:
+            level = "low"
+            label = "Low"
+        else:
+            level = "very_low"
+            label = "Very Low"
+        
+        return {
+            "score": round(overall, 2),
+            "percentage": round(overall * 100, 1),
+            "level": level,
+            "label": label,
+            "breakdown": {
+                "source_relevance": round(relevance_score, 2),
+                "answer_consistency": round(consistency, 2),
+                "source_count": source_count,
+                "page_spread": round(spread_score, 2)
+            },
+            "sources": search_results
+        }
+
+confidence_scorer = ConfidenceScorer()
+
+# ========== FEATURE 1: CLARIFICATION REQUEST ==========
+class ClarificationHandler:
+    def needs_clarification(self, confidence: float, question: str, answer: str) -> bool:
+        """Determine if clarification is needed"""
+        # Low confidence or ambiguous question
+        if confidence < 0.4:
+            return True
+        
+        # Short answer with low confidence
+        if confidence < 0.6 and len(answer.split()) < 15:
+            return True
+        
+        # Question contains ambiguous terms
+        ambiguous_terms = ['it', 'they', 'them', 'this', 'that', 'these', 'those']
+        if any(term in question.lower().split() for term in ambiguous_terms):
+            if confidence < 0.7:
+                return True
+        
+        return False
+    
+    def generate_suggestions(self, question: str, search_results: List[Dict]) -> List[str]:
+        """Generate clarification suggestions"""
+        suggestions = []
+        
+        # Extract key terms from search results
+        if search_results:
+            text = " ".join([r["text"] for r in search_results[:2]])
+            words = text.split()
+            
+            # Find potential alternative terms
+            common_words = [w for w in words if len(w) > 3]
+            if common_words:
+                # Create alternative questions
+                word = common_words[0] if common_words else "topic"
+                suggestions.append(f"Did you mean '{word}'?")
+                
+                if len(common_words) > 1:
+                    suggestions.append(f"Are you asking about '{common_words[1]}'?")
+        
+        # Generic suggestions
+        if not suggestions:
+            suggestions = [
+                "Could you rephrase your question?",
+                "Please provide more context.",
+                "Try asking about a specific aspect."
+            ]
+        
+        return suggestions[:3]
+
+clarification_handler = ClarificationHandler()
+
+# ========== MAIN APPLICATION ==========
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    return """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Enhanced Multi-Agent Research Swarm</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            max-width: 1000px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 20px;
+            padding: 30px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+        }
+        h1 {
+            color: #667eea;
+            text-align: center;
+            font-size: 2.5em;
+            margin-bottom: 10px;
+        }
+        .subtitle {
+            text-align: center;
+            color: #666;
+            margin-bottom: 30px;
+        }
+        .features-banner {
+            display: flex;
+            gap: 10px;
+            justify-content: center;
+            flex-wrap: wrap;
+            margin-bottom: 20px;
+        }
+        .feature-tag {
+            background: #f8f9ff;
+            padding: 5px 15px;
+            border-radius: 20px;
+            font-size: 12px;
+            color: #667eea;
+            border: 1px solid #667eea;
+        }
+        .upload-section {
+            border: 2px dashed #667eea;
+            padding: 30px;
+            border-radius: 15px;
+            text-align: center;
+            margin-bottom: 25px;
+            background: #f8f9ff;
+        }
+        .upload-label {
+            background: #667eea;
+            color: white;
+            padding: 12px 30px;
+            border-radius: 25px;
+            cursor: pointer;
+            display: inline-block;
+            transition: all 0.3s;
+            border: none;
+            font-size: 16px;
+        }
+        .upload-label:hover {
+            background: #764ba2;
+            transform: scale(1.05);
+        }
+        input[type="file"] { display: none; }
+        .query-section {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        .query-section input {
+            flex: 1;
+            padding: 15px;
+            border: 2px solid #e0e0e0;
+            border-radius: 25px;
+            font-size: 16px;
+        }
+        .query-section input:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+        .query-section button {
+            padding: 15px 40px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 25px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: all 0.3s;
+            font-weight: bold;
+        }
+        .query-section button:hover {
+            transform: scale(1.05);
+            box-shadow: 0 10px 30px rgba(102, 126, 234, 0.4);
+        }
+        .results {
+            margin-top: 30px;
+            display: none;
+        }
+        .results.active { display: block; }
+        .agent-card {
+            background: #f8f9ff;
+            border-radius: 10px;
+            padding: 20px;
+            margin-bottom: 15px;
+            border-left: 5px solid #667eea;
+        }
+        .agent-card h3 {
+            color: #667eea;
+            margin-bottom: 10px;
+        }
+        .status {
+            display: inline-block;
+            padding: 4px 12px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .status.success { background: #d4edda; color: #155724; }
+        .status.error { background: #f8d7da; color: #721c24; }
+        .status.warning { background: #fff3cd; color: #856404; }
+        .final-answer {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 25px;
+            border-radius: 15px;
+            margin-top: 20px;
+        }
+        .final-answer h2 { margin-bottom: 10px; }
+        .confidence-meter {
+            background: rgba(255,255,255,0.2);
+            border-radius: 10px;
+            padding: 15px;
+            margin-top: 15px;
+        }
+        .confidence-bar {
+            height: 10px;
+            background: rgba(255,255,255,0.3);
+            border-radius: 5px;
+            overflow: hidden;
+            margin-top: 5px;
+        }
+        .confidence-fill {
+            height: 100%;
+            background: #4ade80;
+            border-radius: 5px;
+            transition: width 0.5s;
+        }
+        .citation {
+            background: rgba(255,255,255,0.1);
+            padding: 10px;
+            border-radius: 5px;
+            margin-top: 10px;
+            font-size: 14px;
+        }
+        .loading {
+            display: none;
+            text-align: center;
+            padding: 30px;
+        }
+        .loading.active { display: block; }
+        .spinner {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #667eea;
+            border-radius: 50%;
+            width: 50px;
+            height: 50px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .file-info { margin-top: 10px; color: #666; }
+        .status-bar {
+            display: flex;
+            gap: 15px;
+            justify-content: center;
+            flex-wrap: wrap;
+            margin-bottom: 20px;
+            padding: 10px;
+            background: #f8f9ff;
+            border-radius: 10px;
+        }
+        .status-item {
+            padding: 5px 15px;
+            border-radius: 15px;
+            font-size: 14px;
+            font-weight: bold;
+        }
+        .status-item.healthy { background: #d4edda; color: #155724; }
+        .status-item.error { background: #f8d7da; color: #721c24; }
+        .btn {
+            padding: 10px 30px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 25px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.3s;
+        }
+        .btn:hover { background: #764ba2; transform: scale(1.05); }
+        .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+        .status-text { margin-top: 10px; padding: 10px; border-radius: 10px; }
+        .status-text.success { background: #d4edda; color: #155724; }
+        .status-text.error { background: #f8d7da; color: #721c24; }
+        .clarification {
+            background: #fff3cd;
+            border: 2px solid #ffc107;
+            padding: 15px;
+            border-radius: 10px;
+            margin-top: 15px;
+            color: #856404;
+        }
+        .clarification button {
+            margin: 5px;
+            padding: 8px 20px;
+            border: 1px solid #856404;
+            background: white;
+            border-radius: 15px;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+        .clarification button:hover {
+            background: #856404;
+            color: white;
+        }
+        .language-select {
+            padding: 8px;
+            border-radius: 15px;
+            border: 1px solid #667eea;
+            background: white;
+            margin-bottom: 10px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🧠 Enhanced Multi-Agent Research Swarm</h1>
+        <p class="subtitle">Dynamic agents • Confidence scoring • Multi-language • Anomaly detection</p>
+        
+        <div class="features-banner">
+            <span class="feature-tag">🎯 Confidence Scoring</span>
+            <span class="feature-tag">🔍 Show Your Work</span>
+            <span class="feature-tag">🔀 Dynamic Agent Swarm</span>
+            <span class="feature-tag">🌍 Multi-Language</span>
+            <span class="feature-tag">🛡️ Anomaly Detection</span>
+        </div>
+        
+        <div class="status-bar">
+            <span class="status-item healthy">✅ Search Agent: Ready</span>
+            <span class="status-item healthy">✅ Synthesis Agent: Ready</span>
+            <span class="status-item healthy">✅ Validator Agent: Ready</span>
+            <span class="status-item healthy">✅ Anomaly Detector: Active</span>
+        </div>
+        
+        <div class="upload-section">
+            <h3>📄 Upload PDF Document</h3>
+            <input type="file" id="fileInput" accept=".pdf">
+            <label for="fileInput" class="upload-label">Choose PDF File</label>
+            <div id="fileInfo" class="file-info"></div>
+            <button onclick="uploadFile()" id="uploadBtn" class="btn" style="margin-top:10px;">Upload & Process</button>
+            <div id="uploadStatus" style="margin-top:10px;"></div>
+        </div>
+
+        <div>
+            <select id="languageSelect" class="language-select">
+                <option value="en">🇬🇧 English</option>
+                <option value="es">🇪🇸 Spanish</option>
+                <option value="fr">🇫🇷 French</option>
+                <option value="de">🇩🇪 German</option>
+                <option value="hi">🇮🇳 Hindi</option>
+                <option value="zh">🇨🇳 Chinese</option>
+                <option value="ja">🇯🇵 Japanese</option>
+            </select>
+        </div>
+
+        <div class="query-section">
+            <input type="text" id="questionInput" placeholder="Ask a question about the document...">
+            <button onclick="askQuestion()" id="searchBtn">🔍 Research</button>
+        </div>
+
+        <div class="loading" id="loading">
+            <div class="spinner"></div>
+            <p style="margin-top: 20px; color: #667eea; font-weight: bold;">Agents are researching...</p>
+        </div>
+
+        <div class="results" id="results">
+            <div id="agentOutput"></div>
+            <div class="final-answer" id="finalAnswer"></div>
+        </div>
+    </div>
+
+    <script>
+        let uploadedFile = null;
+
+        document.getElementById('fileInput').addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (file) {
+                uploadedFile = file;
+                document.getElementById('fileInfo').textContent = '📎 ' + file.name + ' (' + (file.size/1024/1024).toFixed(2) + ' MB)';
+                document.getElementById('uploadStatus').innerHTML = '';
+            }
+        });
+
+        async function uploadFile() {
+            if (!uploadedFile) {
+                alert('Please select a PDF file first');
+                return;
+            }
+
+            const btn = document.getElementById('uploadBtn');
+            btn.disabled = true;
+            btn.textContent = 'Processing...';
+            document.getElementById('uploadStatus').innerHTML = '<div style="color:#667eea;">📤 Uploading...</div>';
+
+            const formData = new FormData();
+            formData.append('file', uploadedFile);
+
+            try {
+                const response = await fetch('/upload', {
+                    method: 'POST',
+                    body: formData
+                });
+                const data = await response.json();
+                document.getElementById('uploadStatus').innerHTML = 
+                    '<div class="status-text success">✅ ' + data.message + '</div>';
+                alert('✅ Document uploaded and processed successfully!');
+            } catch (error) {
+                document.getElementById('uploadStatus').innerHTML = 
+                    '<div class="status-text error">❌ Upload failed: ' + error.message + '</div>';
+            }
+
+            btn.disabled = false;
+            btn.textContent = 'Upload & Process';
+        }
+
+        async function askQuestion() {
+            const question = document.getElementById('questionInput').value;
+            if (!question) {
+                alert('Please enter a question');
+                return;
+            }
+
+            if (!uploadedFile) {
+                alert('Please upload a PDF document first');
+                return;
+            }
+
+            const language = document.getElementById('languageSelect').value;
+
+            const btn = document.getElementById('searchBtn');
+            btn.disabled = true;
+            btn.textContent = 'Researching...';
+            document.getElementById('loading').classList.add('active');
+            document.getElementById('results').classList.remove('active');
+
+            try {
+                const response = await fetch('/ask', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ 
+                        question: question,
+                        language: language
+                    })
+                });
+
+                const data = await response.json();
+                
+                document.getElementById('loading').classList.remove('active');
+                document.getElementById('results').classList.add('active');
+
+                let agentHTML = '';
+                
+                // Show agent details
+                agentHTML += `
+                    <div class="agent-card">
+                        <h3>🔍 Dynamic Agent Swarm</h3>
+                        <span class="status success">${data.agent_count} AGENTS ACTIVE</span>
+                        <p><strong>Complexity:</strong> ${data.complexity}</p>
+                        <p><strong>Agents:</strong> ${data.agent_roles.join(' → ')}</p>
+                    </div>
+                `;
+                
+                agentHTML += `
+                    <div class="agent-card">
+                        <h3>🔍 Search Agent</h3>
+                        <span class="status ${data.search_status === 'success' ? 'success' : 'error'}">${data.search_status.toUpperCase()}</span>
+                        <p><strong>Found:</strong> ${data.sources_found} relevant sources</p>
+                    </div>
+                `;
+
+                agentHTML += `
+                    <div class="agent-card">
+                        <h3>🧠 Synthesis Agent</h3>
+                        <span class="status ${data.synthesis_status === 'success' ? 'success' : 'error'}">${data.synthesis_status.toUpperCase()}</span>
+                        <p><strong>Answer generated</strong></p>
+                    </div>
+                `;
+
+                agentHTML += `
+                    <div class="agent-card">
+                        <h3>✅ Validator Agent</h3>
+                        <span class="status ${data.validation_valid ? 'success' : 'error'}">${data.validation_valid ? 'VALID' : 'INVALID'}</span>
+                        <p><strong>${data.validation_message}</strong></p>
+                    </div>
+                `;
+
+                // Anomaly detection
+                if (data.anomalies && data.anomalies.length > 0) {
+                    agentHTML += `
+                        <div class="agent-card" style="border-left-color: #ff6b6b;">
+                            <h3>🛡️ Anomaly Detector</h3>
+                            <span class="status warning">${data.anomaly_severity.toUpperCase()}</span>
+                            ${data.anomalies.map(a => `<p><strong>⚠️ ${a.type}:</strong> ${a.message}</p>`).join('')}
+                            ${data.anomaly_severity === 'high' ? '<p style="color:red;font-weight:bold;">🚨 Anomaly detected! Answer interrupted.</p>' : ''}
+                        </div>
+                    `;
+                }
+
+                document.getElementById('agentOutput').innerHTML = agentHTML;
+
+                // Build final answer with confidence and citations
+                let answerHTML = `
+                    <h2>🎯 Final Answer</h2>
+                    <p>${data.final_answer}</p>
+                `;
+
+                // Confidence score
+                if (data.confidence && data.confidence.percentage) {
+                    const conf = data.confidence;
+                    const color = conf.percentage > 70 ? '#4ade80' : conf.percentage > 50 ? '#fbbf24' : '#f87171';
+                    answerHTML += `
+                        <div class="confidence-meter">
+                            <div style="display:flex;justify-content:space-between;">
+                                <span>Confidence Score</span>
+                                <span><strong>${conf.percentage}%</strong> (${conf.label})</span>
+                            </div>
+                            <div class="confidence-bar">
+                                <div class="confidence-fill" style="width:${conf.percentage}%;background:${color};"></div>
+                            </div>
+                            <div style="margin-top:10px;font-size:14px;opacity:0.8;">
+                                <div>📊 Source Relevance: ${Math.round(conf.breakdown.source_relevance * 100)}%</div>
+                                <div>📝 Answer Consistency: ${Math.round(conf.breakdown.answer_consistency * 100)}%</div>
+                                <div>📚 Sources Found: ${conf.breakdown.source_count}</div>
+                            </div>
+                        </div>
+                    `;
+                }
+
+                // Citations
+                if (data.citations && data.citations.length > 0) {
+                    answerHTML += `
+                        <div style="margin-top:15px;">
+                            <p style="font-weight:bold;">📚 Citations:</p>
+                            ${data.citations.map(c => `
+                                <div class="citation">
+                                    <strong>Page ${c.page || 'N/A'}</strong>
+                                    <div style="margin-top:5px;opacity:0.8;">"${c.text}"</div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    `;
+                }
+
+                // Clarification request
+                if (data.needs_clarification) {
+                    answerHTML += `
+                        <div class="clarification">
+                            <p><strong>💡 Clarification Needed</strong></p>
+                            <p>${data.clarification_message}</p>
+                            ${data.clarification_suggestions ? `
+                                <div style="margin-top:10px;">
+                                    ${data.clarification_suggestions.map(s => 
+                                        `<button onclick="document.getElementById('questionInput').value='${s}';askQuestion();">${s}</button>`
+                                    ).join('')}
+                                </div>
+                            ` : ''}
+                        </div>
+                    `;
+                }
+
+                answerHTML += `
+                    <p style="margin-top:15px;font-size:14px;opacity:0.8;">
+                        🔒 Zero data left your network | 🤖 ${data.agent_count} agents collaborated
+                        ${data.language_detected ? ` | 🌍 ${data.language_detected}` : ''}
+                    </p>
+                `;
+
+                document.getElementById('finalAnswer').innerHTML = answerHTML;
+
+            } catch (error) {
+                document.getElementById('loading').classList.remove('active');
+                alert('Error: ' + error.message);
+            }
+
+            btn.disabled = false;
+            btn.textContent = '🔍 Research';
+        }
+
+        document.getElementById('questionInput').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') askQuestion();
+        });
+    </script>
+</body>
+</html>
+    """
+
+@app.post("/upload")
+async def upload_file(file: UploadFile = File(...)):
+    """Upload and process a PDF document"""
+    try:
+        file_path = f"/app/data/{file.filename}"
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        
+        search_agent = SearchAgent()
+        result = search_agent.process_document(file_path)
+        
+        # Store global reference
+        global search_agent_global
+        search_agent_global = search_agent
+        
+        if result["status"] == "success":
+            return JSONResponse({
+                "status": "success",
+                "message": f"Document processed: {result['chunks']} text chunks created"
+            })
+        else:
+            return JSONResponse({
+                "status": "error",
+                "message": f"Error: {result.get('error', 'Unknown error')}"
+            })
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# Global search agent reference
+search_agent_global = None
+
+@app.post("/ask")
+async def ask_question(question: Question):
+    """Enhanced ask endpoint with all features"""
+    try:
+        # Feature 1: Multi-language support
+        detected_lang = translator.detect_language(question.question)
+        english_question = question.question
+        
+        if detected_lang != 'en' and question.language != 'en':
+            english_question = translator.translate_to_english(question.question, detected_lang)
+        
+        # Feature 2: Dynamic Agent Swarm
+        agent_count = agent_swarm.spawn_agents(english_question)
+        complexity = agent_swarm.analyze_question_complexity(english_question)
+        agent_roles = [a["role"] for a in agent_count]
+        
+        # Get search agent
+        if search_agent_global is None:
+            return JSONResponse({
+                "error": "No document uploaded. Please upload a PDF first."
+            })
+        
+        # Agent 1: Search
+        search_results, search_status = search_agent_global.search(english_question, question.top_k)
+        
+        # Agent 2: Synthesize
+        if search_results:
+            answer = synthesis_agent.synthesize(english_question, search_results, complexity)
+            synthesis_status = "success"
+        else:
+            answer = "I couldn't find relevant information to answer your question."
+            synthesis_status = "failed"
+        
+        # Feature 4: Anomaly Detection
+        anomaly_result = anomaly_detector.detect(search_results, answer)
+        
+        # Interrupt if anomaly detected
+        if anomaly_result["should_interrupt"]:
+            answer = "⚠️ Anomaly detected: The system found a potential hallucination. Please rephrase your question or upload a more relevant document."
+        
+        # Feature 1: Confidence Scoring
+        confidence = confidence_scorer.calculate_confidence(search_results, answer)
+        
+        # Agent 3: Validate
+        validation_result = validator_agent.validate(english_question, answer, search_results, confidence["score"])
+        
+        # Feature 1: Check if clarification needed
+        needs_clarification = clarification_handler.needs_clarification(
+            confidence["score"], 
+            english_question, 
+            answer
+        )
+        
+        clarification_suggestions = []
+        clarification_message = ""
+        
+        if needs_clarification:
+            clarification_suggestions = clarification_handler.generate_suggestions(
+                english_question, 
+                search_results
+            )
+            clarification_message = "I'm not confident in my answer. Please clarify your question:"
+        
+        # Build citations
+        citations = []
+        for r in search_results[:3]:
+            citations.append({
+                "text": r["text"][:200] + "...",
+                "page": r.get("page", "N/A"),
+                "score": r.get("score", 0)
+            })
+        
+        # Determine final answer
+        if validation_result["valid"] and not anomaly_result["should_interrupt"]:
+            final_answer = answer
+        elif anomaly_result["should_interrupt"]:
+            final_answer = answer
+        elif search_results:
+            final_answer = f"⚠️ {validation_result['message']}. Based on the document: {answer}"
+        else:
+            final_answer = f"⚠️ The document does not contain information about: '{question.question}'. Try rephrasing or upload a more relevant document."
+        
+        # Translate answer back if needed
+        if detected_lang != 'en' and question.language != 'en':
+            final_answer = translator.translate_from_english(final_answer, detected_lang)
+        
+        return JSONResponse({
+            # Basic info
+            "search_status": search_status,
+            "sources_found": len(search_results),
+            "synthesis_status": synthesis_status,
+            "validation_valid": validation_result["valid"],
+            "validation_message": validation_result["message"],
+            "final_answer": final_answer,
+            
+            # Feature 1: Confidence
+            "confidence": confidence,
+            "citations": citations,
+            
+            # Feature 1: Clarification
+            "needs_clarification": needs_clarification,
+            "clarification_message": clarification_message,
+            "clarification_suggestions": clarification_suggestions,
+            
+            # Feature 2: Dynamic Swarm
+            "agent_count": len(agent_count),
+            "agent_roles": agent_roles,
+            "complexity": complexity,
+            
+            # Feature 3: Multi-language
+            "language_detected": detected_lang,
+            "original_question": question.question,
+            "translated_question": english_question if detected_lang != 'en' else None,
+            
+            # Feature 4: Anomaly Detection
+            "anomalies": anomaly_result["anomalies"],
+            "anomaly_severity": anomaly_result["severity"],
+            "anomaly_interrupted": anomaly_result["should_interrupt"]
+        })
+        
+    except Exception as e:
+        logger.error(f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/status")
+async def get_status():
+    """Get system status"""
+    return {
+        "search_agent": "healthy",
+        "synthesis_agent": "healthy",
+        "validator_agent": "healthy",
+        "anomaly_detector": "active",
+        "agent_swarm": f"{len(agent_swarm.active_agents)} agents ready",
+        "multi_language": "active",
+        "confidence_scoring": "active"
+    }
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)

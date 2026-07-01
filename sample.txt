@@ -1,0 +1,9 @@
+Artificial Intelligence (AI) is the simulation of human intelligence in machines.
+Multi-Agent Systems (MAS) consist of multiple interacting intelligent agents.
+Each agent has specific roles and responsibilities.
+Agents communicate and collaborate to solve complex problems.
+Containerization with Docker allows AI systems to be deployed anywhere.
+Offline AI models ensure data privacy and security.
+The research swarm uses specialized agents to prevent hallucinations.
+Vector databases enable efficient similarity search.
+Large Language Models help in understanding and generating text.
